@@ -6,7 +6,8 @@ import { saveSnapshots } from "./db.js";
 
 const LIVE_CACHE_TTL_MS = 60 * 60 * 1000;
 const SIMULATED_CACHE_TTL_MS = 5 * 60 * 1000;
-const FETCH_BATCH_SIZE = 2; // neighborhoods at a time (was 8 parallel = 16 requests)
+// Open-Meteo multi-location requests: all neighborhoods in one call per API,
+// reducing request count from 16 to 2 and avoiding shared-IP rate limits.
 let cache = null; // { fetchedAt, source, neighborhoods: [...] }
 
 function bostonNowHourKey() {
@@ -49,27 +50,46 @@ async function fetchJson(url, label = "Open-Meteo") {
   throw lastErr;
 }
 
-async function fetchNeighborhood(n) {
-  const aqUrl = `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${n.lat}&longitude=${n.lon}&hourly=pm2_5,pm10,us_aqi,ozone,nitrogen_dioxide&past_days=7&forecast_days=3&timezone=America%2FNew_York`;
-  const wxUrl = `https://api.open-meteo.com/v1/forecast?latitude=${n.lat}&longitude=${n.lon}&hourly=temperature_2m,relative_humidity_2m,wind_speed_10m,precipitation&past_days=7&forecast_days=3&timezone=America%2FNew_York`;
-  // Sequential within a neighborhood to avoid request bursts on shared IPs (Render).
-  const aq = await fetchJson(aqUrl, `${n.id} air-quality`);
-  const wx = await fetchJson(wxUrl, `${n.id} weather`);
-  const times = aq.hourly.time;
-  const wxByTime = new Map(wx.hourly.time.map((t, i) => [t, i]));
-  const rows = times.map((time, i) => {
-    const j = wxByTime.get(time);
-    return {
-      time,
-      pm25: aq.hourly.pm2_5[i], pm10: aq.hourly.pm10[i], aqi: aq.hourly.us_aqi[i],
-      ozone: aq.hourly.ozone[i], no2: aq.hourly.nitrogen_dioxide[i],
-      temp: j != null ? wx.hourly.temperature_2m[j] : null,
-      humidity: j != null ? wx.hourly.relative_humidity_2m[j] : null,
-      wind: j != null ? wx.hourly.wind_speed_10m[j] : null,
-      precip: j != null ? wx.hourly.precipitation[j] : null,
-    };
-  }).filter((r) => r.pm25 != null);
-  return { ...n, rows };
+function asLocationArray(payload, label) {
+  const locations = Array.isArray(payload) ? payload : [payload];
+  if (locations.length !== NEIGHBORHOODS.length) {
+    throw new Error(`${label} returned ${locations.length} locations, expected ${NEIGHBORHOODS.length}`);
+  }
+  for (const [i, location] of locations.entries()) {
+    if (!location?.hourly?.time?.length) {
+      throw new Error(`${label} location ${i} (${NEIGHBORHOODS[i].id}) missing hourly data`);
+    }
+  }
+  return locations;
+}
+
+async function fetchAllNeighborhoods() {
+  const latitudes = NEIGHBORHOODS.map((n) => n.lat).join(",");
+  const longitudes = NEIGHBORHOODS.map((n) => n.lon).join(",");
+  const aqUrl = `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${latitudes}&longitude=${longitudes}&hourly=pm2_5,pm10,us_aqi,ozone,nitrogen_dioxide&past_days=7&forecast_days=3&timezone=America%2FNew_York`;
+  const wxUrl = `https://api.open-meteo.com/v1/forecast?latitude=${latitudes}&longitude=${longitudes}&hourly=temperature_2m,relative_humidity_2m,wind_speed_10m,precipitation&past_days=7&forecast_days=3&timezone=America%2FNew_York`;
+  // Sequential: only two requests total, no burst from Render's shared IP.
+  const aqLocations = asLocationArray(await fetchJson(aqUrl, "all neighborhoods air-quality"), "air-quality");
+  const wxLocations = asLocationArray(await fetchJson(wxUrl, "all neighborhoods weather"), "weather");
+  return NEIGHBORHOODS.map((n, locationIndex) => {
+    const aq = aqLocations[locationIndex];
+    const wx = wxLocations[locationIndex];
+    const times = aq.hourly.time;
+    const wxByTime = new Map(wx.hourly.time.map((t, i) => [t, i]));
+    const rows = times.map((time, i) => {
+      const j = wxByTime.get(time);
+      return {
+        time,
+        pm25: aq.hourly.pm2_5[i], pm10: aq.hourly.pm10[i], aqi: aq.hourly.us_aqi[i],
+        ozone: aq.hourly.ozone[i], no2: aq.hourly.nitrogen_dioxide[i],
+        temp: j != null ? wx.hourly.temperature_2m[j] : null,
+        humidity: j != null ? wx.hourly.relative_humidity_2m[j] : null,
+        wind: j != null ? wx.hourly.wind_speed_10m[j] : null,
+        precip: j != null ? wx.hourly.precipitation[j] : null,
+      };
+    }).filter((r) => r.pm25 != null);
+    return { ...n, rows };
+  });
 }
 
 // --- Deterministic simulated fallback (labelled, never passed off as real) ---
@@ -116,11 +136,7 @@ export async function getData({ force = false } = {}) {
   if (!force && cache && Date.now() - cache.fetchedAtMs < ttl) return cache;
   let neighborhoods, source;
   try {
-    neighborhoods = [];
-    for (let i = 0; i < NEIGHBORHOODS.length; i += FETCH_BATCH_SIZE) {
-      const batch = NEIGHBORHOODS.slice(i, i + FETCH_BATCH_SIZE);
-      neighborhoods.push(...(await Promise.all(batch.map(fetchNeighborhood))));
-    }
+    neighborhoods = await fetchAllNeighborhoods();
     const total = neighborhoods.reduce((s, n) => s + n.rows.length, 0);
     if (total < 500) throw new Error("Open-Meteo returned too little data");
     source = "open-meteo-live";
