@@ -1,0 +1,11 @@
+# Netlify deployment for the React frontend.
+# In Netlify, set: VITE_API_URL = https://boston-air-quality-api.onrender.com
+[build]
+  base = "frontend"
+  command = "npm run build"
+  publish = "dist"
+
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200

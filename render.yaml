@@ -1,0 +1,32 @@
+# Render Blueprint for the Boston Air Express API.
+services:
+  - type: web
+    name: boston-air-quality-api
+    runtime: node
+    plan: free
+    rootDir: backend
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      # Neon Postgres connection string. Until set, in-memory users only.
+      - key: DATABASE_URL
+        sync: false
+      # Secret for signing auth tokens. Set a long random value in Render.
+      - key: AUTH_SECRET
+        sync: false
+      # Gemini LLM (free tier) for AI assistant synthesis. Without it, the
+      # deterministic grounded fallback answers fully.
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: "gemini-flash-lite-latest"
+      # Optional secondary OpenAI-compatible LLM.
+      - key: LLM_API_KEY
+        sync: false
+      - key: LLM_MODEL
+        value: "gpt-4o-mini"
+      - key: LLM_BASE_URL
+        value: "https://api.openai.com/v1"
