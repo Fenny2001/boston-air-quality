@@ -5,9 +5,9 @@ quality across eight Boston neighborhoods, forecasts PM2.5 pollution 24 hours
 ahead with a machine-learning model, detects unusual pollution spikes, and
 explains conditions in plain English with a Gemini-powered AI assistant.
 
-**Live demo:** _TODO after deployment_
-- Frontend (Netlify): `<!-- TODO: add Netlify URL -->`
-- Backend API (Render): `<!-- TODO: add Render URL -->` (health: `/api/health`)
+**Live demo:** https://boston-air-quality.netlify.app/ (demo@bostonair.app / demo1234)
+- Frontend (Netlify): https://boston-air-quality.netlify.app/
+- Backend API (Render): https://boston-air-quality-api.onrender.com (health: `/api/health`)
 - Database: Neon Postgres
 - Demo login: `demo@bostonair.app` / `demo1234` (clearly a demo account)
 

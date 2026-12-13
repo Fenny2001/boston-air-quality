@@ -4,7 +4,9 @@
 import { NEIGHBORHOODS, aqiCategory, pm25ToAqi } from "./neighborhoods.js";
 import { saveSnapshots } from "./db.js";
 
-const CACHE_TTL_MS = 60 * 60 * 1000;
+const LIVE_CACHE_TTL_MS = 60 * 60 * 1000;
+const SIMULATED_CACHE_TTL_MS = 5 * 60 * 1000;
+const FETCH_BATCH_SIZE = 2; // neighborhoods at a time (was 8 parallel = 16 requests)
 let cache = null; // { fetchedAt, source, neighborhoods: [...] }
 
 function bostonNowHourKey() {
@@ -18,16 +20,41 @@ function bostonNowHourKey() {
   return `${get("year")}-${get("month")}-${get("day")}T${hour}:00`;
 }
 
-async function fetchJson(url) {
-  const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
-  if (!res.ok) throw new Error(`HTTP ${res.status} for ${url.split("?")[0]}`);
-  return res.json();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function fetchJson(url, label = "Open-Meteo") {
+  let lastErr;
+  for (let attempt = 0; attempt <= 2; attempt++) {
+    try {
+      const res = await fetch(url, {
+        signal: AbortSignal.timeout(20000),
+        headers: {
+          "User-Agent": "BostonAir/1.0 (air-quality dashboard; +https://github.com/Fenny2001/boston-air-quality)",
+          Accept: "application/json",
+        },
+      });
+      if (!res.ok) {
+        const body = await res.text().catch(() => "");
+        const err = new Error(`HTTP ${res.status} ${res.statusText} for ${url.split("?")[0]}${body ? `: ${body.slice(0, 200)}` : ""}`);
+        err.status = res.status;
+        throw err;
+      }
+      return await res.json();
+    } catch (err) {
+      lastErr = err;
+      console.warn(`Open-Meteo fetch failed (${label}, attempt ${attempt + 1}/3): status=${err.status ?? "n/a"} message=${err.message}`);
+      if (attempt < 2) await sleep(500 * 2 ** attempt + Math.random() * 250);
+    }
+  }
+  throw lastErr;
 }
 
 async function fetchNeighborhood(n) {
   const aqUrl = `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${n.lat}&longitude=${n.lon}&hourly=pm2_5,pm10,us_aqi,ozone,nitrogen_dioxide&past_days=7&forecast_days=3&timezone=America%2FNew_York`;
   const wxUrl = `https://api.open-meteo.com/v1/forecast?latitude=${n.lat}&longitude=${n.lon}&hourly=temperature_2m,relative_humidity_2m,wind_speed_10m,precipitation&past_days=7&forecast_days=3&timezone=America%2FNew_York`;
-  const [aq, wx] = await Promise.all([fetchJson(aqUrl), fetchJson(wxUrl)]);
+  // Sequential within a neighborhood to avoid request bursts on shared IPs (Render).
+  const aq = await fetchJson(aqUrl, `${n.id} air-quality`);
+  const wx = await fetchJson(wxUrl, `${n.id} weather`);
   const times = aq.hourly.time;
   const wxByTime = new Map(wx.hourly.time.map((t, i) => [t, i]));
   const rows = times.map((time, i) => {
@@ -85,15 +112,20 @@ function simulatedNeighborhood(n, idx) {
 }
 
 export async function getData({ force = false } = {}) {
-  if (!force && cache && Date.now() - cache.fetchedAtMs < CACHE_TTL_MS) return cache;
+  const ttl = cache?.source === "open-meteo-live" ? LIVE_CACHE_TTL_MS : SIMULATED_CACHE_TTL_MS;
+  if (!force && cache && Date.now() - cache.fetchedAtMs < ttl) return cache;
   let neighborhoods, source;
   try {
-    neighborhoods = await Promise.all(NEIGHBORHOODS.map(fetchNeighborhood));
+    neighborhoods = [];
+    for (let i = 0; i < NEIGHBORHOODS.length; i += FETCH_BATCH_SIZE) {
+      const batch = NEIGHBORHOODS.slice(i, i + FETCH_BATCH_SIZE);
+      neighborhoods.push(...(await Promise.all(batch.map(fetchNeighborhood))));
+    }
     const total = neighborhoods.reduce((s, n) => s + n.rows.length, 0);
     if (total < 500) throw new Error("Open-Meteo returned too little data");
     source = "open-meteo-live";
   } catch (err) {
-    console.warn("Open-Meteo fetch failed, using SIMULATED fallback:", err.message);
+    console.warn(`Open-Meteo fetch failed, using SIMULATED fallback (retry live in 5m): status=${err.status ?? "n/a"} message=${err.message}`);
     neighborhoods = NEIGHBORHOODS.map(simulatedNeighborhood);
     source = "simulated-fallback";
   }
